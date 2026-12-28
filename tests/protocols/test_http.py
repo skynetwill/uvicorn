@@ -1287,6 +1287,42 @@ async def test_close_connection_with_post_request(http_protocol_cls: type[HTTPPr
     assert b"Body: {'hello': 'world'}" in protocol.transport.buffer
 
 
+@pytest.mark.parametrize("setup", ["connection-close", "keep-alive-timeout"])
+async def test_data_received_after_close_is_ignored(setup: str):
+    """`transport.close()` is graceful, so the event loop may still deliver data afterwards."""
+    headers = {"connection": "close"} if setup == "connection-close" else {}
+    app = Response("Hello, world", media_type="text/plain", headers=headers)
+
+    protocol = get_connected_protocol(app, H11Protocol)
+    protocol.data_received(SIMPLE_GET_REQUEST)
+    await protocol.loop.run_one()
+    if setup == "keep-alive-timeout":
+        protocol.loop.run_later(with_delay=5)
+    assert protocol.transport.is_closing()
+
+    response = protocol.transport.buffer
+    protocol.data_received(SIMPLE_GET_REQUEST)
+    assert protocol.transport.buffer == response
+
+
+async def test_parse_error_after_response_started_closes_connection():
+    """h11 can't send a 400 once a response has been started, so the connection is closed instead."""
+    app = Response(b"", status_code=204)
+    chunked_post_with_partial_body = (
+        b"POST / HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n"
+    )
+
+    protocol = get_connected_protocol(app, H11Protocol)
+    protocol.data_received(chunked_post_with_partial_body)
+    await protocol.loop.run_one()
+    assert b"HTTP/1.1 204 No Content" in protocol.transport.buffer
+    assert not protocol.transport.is_closing()
+
+    protocol.data_received(b"ZZ\r\n")
+    assert protocol.transport.is_closing()
+    assert b"HTTP/1.1 400" not in protocol.transport.buffer
+
+
 async def test_iterator_headers(http_protocol_cls: type[HTTPProtocol]):
     async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
         headers = iter([(b"x-test-header", b"test value")])

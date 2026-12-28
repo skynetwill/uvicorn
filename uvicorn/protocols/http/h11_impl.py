@@ -178,6 +178,11 @@ class H11Protocol(asyncio.Protocol):
         return False
 
     def data_received(self, data: bytes) -> None:
+        # `transport.close()` is graceful, so data can still be delivered afterwards.
+        # The connection is already gone, so there's nothing left to do with it.
+        if self.transport.is_closing():
+            return
+
         self._unset_keepalive_if_required()
 
         self.conn.receive_data(data)
@@ -303,6 +308,12 @@ class H11Protocol(asyncio.Protocol):
         protocol.data_received(b"".join(output))
 
     def send_400_response(self, msg: str) -> None:
+        # h11 only accepts a response before we've started sending one, e.g. when a
+        # malformed request body arrives after an early response was already sent.
+        if self.conn.our_state not in (h11.IDLE, h11.SEND_RESPONSE):
+            self.transport.close()
+            return
+
         reason = STATUS_PHRASES[400]
         headers: list[tuple[bytes, bytes]] = [
             (b"content-type", b"text/plain; charset=utf-8"),
