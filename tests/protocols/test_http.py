@@ -1254,6 +1254,37 @@ async def test_httptools_http10_keep_alive_disabled() -> None:
     assert b"connection: close\r\n" in protocol.transport.buffer.lower()
 
 
+@skip_if_no_httptools
+@pytest.mark.parametrize(
+    ("raw_request", "framing", "closes"),
+    [
+        pytest.param(HTTP10_GET_REQUEST, b"connection: close\r\n\r\nHello, world", True, id="http10-close-delimited"),
+        pytest.param(
+            SIMPLE_GET_REQUEST,
+            b"transfer-encoding: chunked\r\n\r\n7\r\nHello, \r\n5\r\nworld\r\n0\r\n\r\n",
+            False,
+            id="http11-chunked",
+        ),
+    ],
+)
+async def test_httptools_streaming_response_framing_by_http_version(
+    raw_request: bytes, framing: bytes, closes: bool
+) -> None:
+    """RFC 9112 §6.1 forbids chunked responses to HTTP/1.0 clients, which get a close-delimited body instead."""
+
+    async def app(scope: Scope, receive: ASGIReceiveCallable, send: ASGISendCallable):
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": b"Hello, ", "more_body": True})
+        await send({"type": "http.response.body", "body": b"world", "more_body": False})
+
+    protocol = get_connected_protocol(app, HttpToolsProtocol, access_log=False)
+    protocol.data_received(raw_request)
+    await protocol.loop.run_one()
+
+    assert protocol.transport.buffer == b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n" + framing
+    assert protocol.transport.is_closing() == closes
+
+
 async def test_close_connection_with_multiple_requests(http_protocol_cls: type[HTTPProtocol]):
     app = Response("Hello, world", media_type="text/plain")
 

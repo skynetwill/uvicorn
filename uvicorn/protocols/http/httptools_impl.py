@@ -429,6 +429,7 @@ class RequestResponseCycle:
         self.response_started = False
         self.response_complete = False
         self.chunked_encoding: bool | None = None
+        self.close_delimited = False
         self.expected_content_length = 0
 
     # ASGI exception wrapper
@@ -532,8 +533,13 @@ class RequestResponseCycle:
 
             if self.chunked_encoding is None and self.scope["method"] != "HEAD" and status_code not in (204, 304):
                 # Neither content-length nor transfer-encoding specified
-                self.chunked_encoding = True
-                content.append(b"transfer-encoding: chunked\r\n")
+                if self.scope["http_version"] == "1.0":
+                    # RFC 9112 §6.1 forbids chunked responses to HTTP/1.0 clients, so the body is
+                    # delimited by closing the connection instead. `keep_alive` is already False.
+                    self.close_delimited = True
+                else:
+                    self.chunked_encoding = True
+                    content.append(b"transfer-encoding: chunked\r\n")
 
             content.append(b"\r\n")
             self.transport.write(b"".join(content))
@@ -557,6 +563,8 @@ class RequestResponseCycle:
                 if not more_body:
                     content.append(b"0\r\n\r\n")
                 self.transport.write(b"".join(content))
+            elif self.close_delimited:
+                self.transport.write(body)
             else:
                 num_bytes = len(body)
                 if num_bytes > self.expected_content_length:
